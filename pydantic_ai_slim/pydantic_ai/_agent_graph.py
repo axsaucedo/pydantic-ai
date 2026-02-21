@@ -7,7 +7,7 @@ import uuid
 from asyncio import Task
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import field, replace
@@ -1136,7 +1136,7 @@ async def _call_tools(  # noqa: C901
         if parallel_execution_mode == 'sequential':
             for index, call in enumerate(tool_calls):
                 if event := await handle_call_or_result(
-                    _call_tool(tool_manager, call, tool_call_results.get(call.tool_call_id), tool_call_metadata),
+                    _call_tool(tool_manager, call, tool_call_results.get(call.tool_call_id), tool_call_metadata, tracer),
                     index,
                 ):
                     yield event
@@ -1144,7 +1144,7 @@ async def _call_tools(  # noqa: C901
         else:
             tasks = [
                 asyncio.create_task(
-                    _call_tool(tool_manager, call, tool_call_results.get(call.tool_call_id), tool_call_metadata),
+                    _call_tool(tool_manager, call, tool_call_results.get(call.tool_call_id), tool_call_metadata, tracer),
                     name=call.tool_name,
                 )
                 for call in tool_calls
@@ -1206,86 +1206,99 @@ async def _call_tool(
     tool_call: _messages.ToolCallPart,
     tool_call_result: DeferredToolResult | None,
     tool_call_metadata: dict[str, dict[str, Any]] | None,
+    tracer: Tracer | None = None,
 ) -> tuple[_messages.ToolReturnPart | _messages.RetryPromptPart, str | Sequence[_messages.UserContent] | None]:
-    try:
-        if tool_call_result is None:
-            tool_result = await tool_manager.handle_call(tool_call)
-        elif isinstance(tool_call_result, ToolApproved):
-            if tool_call_result.override_args is not None:
-                tool_call = dataclasses.replace(tool_call, args=tool_call_result.override_args)
-            # Get metadata from the tool_call_metadata dict by tool_call_id
-            metadata = tool_call_metadata.get(tool_call.tool_call_id) if tool_call_metadata else None
-            tool_result = await tool_manager.handle_call(tool_call, approved=True, metadata=metadata)
-        elif isinstance(tool_call_result, ToolDenied):
-            return _messages.ToolReturnPart(
-                tool_name=tool_call.tool_name,
-                content=tool_call_result.message,
-                tool_call_id=tool_call.tool_call_id,
-            ), None
-        elif isinstance(tool_call_result, exceptions.ModelRetry):
-            m = _messages.RetryPromptPart(
-                content=tool_call_result.message,
-                tool_name=tool_call.tool_name,
-                tool_call_id=tool_call.tool_call_id,
-            )
-            raise ToolRetryError(m)
-        elif isinstance(tool_call_result, _messages.RetryPromptPart):
-            tool_call_result.tool_name = tool_call.tool_name
-            tool_call_result.tool_call_id = tool_call.tool_call_id
-            raise ToolRetryError(tool_call_result)
-        else:
-            tool_result = tool_call_result
-    except ToolRetryError as e:
-        return e.tool_retry, None
-
-    if isinstance(tool_result, _messages.ToolReturn):
-        tool_return = tool_result
-    else:
-        result_is_list = isinstance(tool_result, list)
-        contents = cast(list[Any], tool_result) if result_is_list else [tool_result]
-
-        return_values: list[Any] = []
-        user_contents: list[str | _messages.UserContent] = []
-        for content in contents:
-            if isinstance(content, _messages.ToolReturn):
-                raise exceptions.UserError(
-                    f'The return value of tool {tool_call.tool_name!r} contains invalid nested `ToolReturn` objects. '
-                    f'`ToolReturn` should be used directly.'
+    span_attrs = {
+        'gen_ai.tool.name': tool_call.tool_name,
+        'gen_ai.tool.call_id': tool_call.tool_call_id or '',
+    }
+    cm = tracer.start_as_current_span(f'tool: {tool_call.tool_name}', attributes=span_attrs) if tracer else nullcontext()
+    with cm as span:
+        try:
+            if tool_call_result is None:
+                tool_result = await tool_manager.handle_call(tool_call)
+            elif isinstance(tool_call_result, ToolApproved):
+                if tool_call_result.override_args is not None:
+                    tool_call = dataclasses.replace(tool_call, args=tool_call_result.override_args)
+                # Get metadata from the tool_call_metadata dict by tool_call_id
+                metadata = tool_call_metadata.get(tool_call.tool_call_id) if tool_call_metadata else None
+                tool_result = await tool_manager.handle_call(tool_call, approved=True, metadata=metadata)
+            elif isinstance(tool_call_result, ToolDenied):
+                return _messages.ToolReturnPart(
+                    tool_name=tool_call.tool_name,
+                    content=tool_call_result.message,
+                    tool_call_id=tool_call.tool_call_id,
+                ), None
+            elif isinstance(tool_call_result, exceptions.ModelRetry):
+                m = _messages.RetryPromptPart(
+                    content=tool_call_result.message,
+                    tool_name=tool_call.tool_name,
+                    tool_call_id=tool_call.tool_call_id,
                 )
-            elif isinstance(content, _messages.MULTI_MODAL_CONTENT_TYPES):
-                identifier = content.identifier
-
-                return_values.append(f'See file {identifier}')
-                user_contents.extend([f'This is file {identifier}:', content])
+                raise ToolRetryError(m)
+            elif isinstance(tool_call_result, _messages.RetryPromptPart):
+                tool_call_result.tool_name = tool_call.tool_name
+                tool_call_result.tool_call_id = tool_call.tool_call_id
+                raise ToolRetryError(tool_call_result)
             else:
-                return_values.append(content)
+                tool_result = tool_call_result
+        except ToolRetryError as e:
+            if span is not None:
+                span.set_attribute('gen_ai.tool.status', 'retry')
+                span.set_attribute('gen_ai.tool.error', str(e.tool_retry.content))
+            return e.tool_retry, None
 
-        tool_return = _messages.ToolReturn(
-            return_value=return_values[0] if len(return_values) == 1 and not result_is_list else return_values,
-            content=user_contents,
+        if isinstance(tool_result, _messages.ToolReturn):
+            tool_return = tool_result
+        else:
+            result_is_list = isinstance(tool_result, list)
+            contents = cast(list[Any], tool_result) if result_is_list else [tool_result]
+
+            return_values: list[Any] = []
+            user_contents: list[str | _messages.UserContent] = []
+            for content in contents:
+                if isinstance(content, _messages.ToolReturn):
+                    raise exceptions.UserError(
+                        f'The return value of tool {tool_call.tool_name!r} contains invalid nested `ToolReturn` objects. '
+                        f'`ToolReturn` should be used directly.'
+                    )
+                elif isinstance(content, _messages.MULTI_MODAL_CONTENT_TYPES):
+                    identifier = content.identifier
+
+                    return_values.append(f'See file {identifier}')
+                    user_contents.extend([f'This is file {identifier}:', content])
+                else:
+                    return_values.append(content)
+
+            tool_return = _messages.ToolReturn(
+                return_value=return_values[0] if len(return_values) == 1 and not result_is_list else return_values,
+                content=user_contents,
+            )
+
+        if (
+            isinstance(tool_return.return_value, _messages.MULTI_MODAL_CONTENT_TYPES)
+            or isinstance(tool_return.return_value, list)
+            and any(
+                isinstance(content, _messages.MULTI_MODAL_CONTENT_TYPES)
+                for content in tool_return.return_value  # type: ignore
+            )
+        ):
+            raise exceptions.UserError(
+                f'The `return_value` of tool {tool_call.tool_name!r} contains invalid nested `MultiModalContent` objects. '
+                f'Please use `content` instead.'
+            )
+
+        return_part = _messages.ToolReturnPart(
+            tool_name=tool_call.tool_name,
+            tool_call_id=tool_call.tool_call_id,
+            content=tool_return.return_value,  # type: ignore
+            metadata=tool_return.metadata,
         )
 
-    if (
-        isinstance(tool_return.return_value, _messages.MULTI_MODAL_CONTENT_TYPES)
-        or isinstance(tool_return.return_value, list)
-        and any(
-            isinstance(content, _messages.MULTI_MODAL_CONTENT_TYPES)
-            for content in tool_return.return_value  # type: ignore
-        )
-    ):
-        raise exceptions.UserError(
-            f'The `return_value` of tool {tool_call.tool_name!r} contains invalid nested `MultiModalContent` objects. '
-            f'Please use `content` instead.'
-        )
+        if span is not None:
+            span.set_attribute('gen_ai.tool.status', 'success')
 
-    return_part = _messages.ToolReturnPart(
-        tool_name=tool_call.tool_name,
-        tool_call_id=tool_call.tool_call_id,
-        content=tool_return.return_value,  # type: ignore
-        metadata=tool_return.metadata,
-    )
-
-    return return_part, tool_return.content or None
+        return return_part, tool_return.content or None
 
 
 @dataclasses.dataclass
